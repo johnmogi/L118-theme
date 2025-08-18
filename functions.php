@@ -1987,12 +1987,12 @@ add_action('admin_notices', function() {
     }
 });
 
-// Debug function to check registered shortcodes
-function debug_registered_shortcodes() {
-    global $shortcode_tags;
-    error_log('Registered Shortcodes: ' . print_r(array_keys($shortcode_tags), true));
-}
-add_action('init', 'debug_registered_shortcodes', 999);
+// // Debug function to check registered shortcodes
+// function debug_registered_shortcodes() {
+//     global $shortcode_tags;
+//     error_log('Registered Shortcodes: ' . print_r(array_keys($shortcode_tags), true));
+// }
+// add_action('init', 'debug_registered_shortcodes', 999);
 
 /**
  * Add custom body class for LearnDash courses
@@ -2050,10 +2050,9 @@ add_filter( 'script_loader_src', 'remove_css_js_version_query', 9999 );
 
 // Load custom user functionality
 require_once get_stylesheet_directory() . '/includes/users/custom-user-redirects.php';
-
-// Load registration code functionality
-require_once get_stylesheet_directory() . '/includes/core/registration-functions.php';
-require_once get_stylesheet_directory() . '/includes/users/class-user-dashboard-shortcode.php';
+// require_once get_stylesheet_directory() . '/includes/users/class-user-dashboard-shortcode.php'; // Disabled - using clean version
+require_once get_stylesheet_directory() . '/includes/users/class-user-dashboard-clean.php';
+require_once get_stylesheet_directory() . '/includes/users/class-group-dashboard-shortcode.php';
 
 // Load Learndash Dashboard Widget
 if (file_exists(get_stylesheet_directory() . '/inc/widgets/LearndashDashboard/LearndashDashboard.php')) {
@@ -2356,6 +2355,116 @@ add_action('wp_enqueue_scripts', 'enqueue_quiz_assets', 20);
 
 // Load Teacher Dashboard
 require_once get_stylesheet_directory() . '/includes/users/class-teacher-dashboard.php';
+
+// Load Teacher Quiz Handler
+require_once get_stylesheet_directory() . '/includes/users/class-teacher-quiz.php';
+
+// Ensure LearnDash is loaded
+if (!function_exists('learndash_get_users_group_ids')) {
+    require_once(WP_PLUGIN_DIR . '/sfwd-lms/includes/ld-groups.php');
+}
+
+// Teacher Quiz Shortcode - Direct implementation to avoid loading issues
+function get_student_teacher_latest_quiz_direct() {
+    if (!is_user_logged_in()) {
+        return false;
+    }
+    
+    $student_id = get_current_user_id();
+    
+    // Get LearnDash groups for this user
+    $learndash_groups = learndash_get_users_group_ids($student_id);
+    $teacher_id = null;
+    
+    // Debug output
+    if (current_user_can('administrator')) {
+        echo '<!-- Debug: Student ID: ' . $student_id . ' -->';
+        echo '<!-- Debug: LearnDash Groups: ' . print_r($learndash_groups, true) . ' -->';
+    }
+    
+    if (!empty($learndash_groups)) {
+        // Get group leaders first (preferred method)
+        foreach ($learndash_groups as $group_id) {
+            $leaders = learndash_get_groups_administrator_ids($group_id);
+            if (!empty($leaders)) {
+                $teacher_id = (int)$leaders[0];
+                break;
+            }
+        }
+        
+        // If no group leaders, fall back to group authors
+        if (!$teacher_id) {
+            foreach ($learndash_groups as $group_id) {
+                $group = get_post($group_id);
+                if ($group && $group->post_author && $group->post_author != 1) {
+                    $teacher_id = (int)$group->post_author;
+                    break;
+                }
+            }
+        }
+        
+        // Last resort: return any group author (including admin)
+        if (!$teacher_id) {
+            foreach ($learndash_groups as $group_id) {
+                $group = get_post($group_id);
+                if ($group && $group->post_author) {
+                    $teacher_id = (int)$group->post_author;
+                    break;
+                }
+            }
+        }
+    }
+    
+    if (!$teacher_id) {
+        return false;
+    }
+    
+    // Get the teacher's latest quiz
+    $args = array(
+        'post_type'      => 'sfwd-quiz',
+        'posts_per_page' => 1,
+        'author'         => $teacher_id,
+        'post_status'    => 'publish',
+        'orderby'        => 'date',
+        'order'          => 'DESC'
+    );
+
+    $query = new WP_Query($args);
+    
+    if ($query->have_posts()) {
+        $quiz = $query->posts[0];
+        $teacher = get_userdata($teacher_id);
+        
+        return array(
+            'quiz_id' => $quiz->ID,
+            'quiz_title' => $quiz->post_title,
+            'quiz_url' => get_permalink($quiz->ID),
+            'teacher_name' => $teacher ? $teacher->display_name : 'Unknown'
+        );
+    }
+
+    return false;
+}
+
+function teacher_quiz_button_shortcode_direct($atts) {
+    $quiz_data = get_student_teacher_latest_quiz_direct();
+    
+    if (!$quiz_data) {
+        return '';
+    }
+    
+    ob_start();
+    ?>
+    <a href="<?php echo esc_url($quiz_data['quiz_url']); ?>" class="dashboard-button teacher-quiz-button">
+        <span class="button-icon">👨‍🏫</span>
+        <span class="button-text"><?php _e('מבחן מורה', 'hello-theme-child'); ?></span>
+    </a>
+    <?php
+    return ob_get_clean();
+}
+
+// Legacy teacher_quiz_button shortcode registration and JS override removed.
+// The shortcode is now registered in includes/users/class-teacher-quiz.php
 
 // Load Teacher-Instructor Role Mapping
 require_once get_stylesheet_directory() . '/includes/users/teacher-role-mapping.php';

@@ -207,30 +207,40 @@ class User_Dashboard_Shortcode {
         }
 
         $current_user_id = get_current_user_id();
-        global $wpdb;
         
-        // Try to get teacher from school_teacher_students table
-        $teacher_id = $wpdb->get_var($wpdb->prepare(
-            "SELECT teacher_id 
-             FROM {$wpdb->prefix}school_teacher_students 
-             WHERE student_id = %d 
-             LIMIT 1",
-            $current_user_id
-        ));
-
-        // If no direct teacher-student relationship, try to get from class
-        if (!$teacher_id) {
-            $teacher_id = $wpdb->get_var($wpdb->prepare(
-                "SELECT sc.teacher_id 
-                 FROM {$wpdb->prefix}school_classes sc
-                 JOIN {$wpdb->prefix}school_students ss ON sc.id = ss.class_id
-                 WHERE ss.wp_user_id = %d
-                 LIMIT 1",
-                $current_user_id
-            ));
+        // Get LearnDash groups for this user
+        $learndash_groups = learndash_get_users_group_ids($current_user_id);
+        
+        if (empty($learndash_groups)) {
+            return false;
+        }
+        
+        // Get group leaders first (preferred method)
+        foreach ($learndash_groups as $group_id) {
+            $leaders = learndash_get_groups_administrator_ids($group_id);
+            if (!empty($leaders)) {
+                return (int)$leaders[0]; // Return first leader found
+            }
+        }
+        
+        // If no group leaders, fall back to group authors
+        foreach ($learndash_groups as $group_id) {
+            $group = get_post($group_id);
+            if ($group && $group->post_author && $group->post_author != 1) {
+                // Skip admin user (ID 1), prefer actual teachers
+                return (int)$group->post_author;
+            }
+        }
+        
+        // Last resort: return any group author (including admin)
+        foreach ($learndash_groups as $group_id) {
+            $group = get_post($group_id);
+            if ($group && $group->post_author) {
+                return (int)$group->post_author;
+            }
         }
 
-        return $teacher_id ? (int)$teacher_id : false;
+        return false;
     }
 
     /**
@@ -241,24 +251,60 @@ class User_Dashboard_Shortcode {
      * @return array Quiz information
      */
     private function get_teacher_quizzes($teacher_id, $limit = 5) {
+        // Ensure we have a valid teacher ID
+        if (empty($teacher_id)) {
+            error_log('Error: Empty teacher ID provided to get_teacher_quizzes');
+            return array();
+        }
+
+        // Log the teacher ID being queried
+        error_log('=== GET_TEACHER_QUIZZES START ===');
+        error_log('Teacher ID: ' . $teacher_id);
+        
+        // First, check if the teacher exists
+        $teacher = get_userdata($teacher_id);
+        if (!$teacher) {
+            error_log('Error: Teacher with ID ' . $teacher_id . ' not found');
+            return array();
+        }
+        
+        error_log('Teacher found: ' . $teacher->user_login . ' (' . $teacher->user_email . ')');
+        
         $args = array(
             'post_type'      => 'sfwd-quiz',
             'posts_per_page' => intval($limit),
             'author'         => $teacher_id,
             'post_status'    => 'publish',
             'orderby'        => 'date',
-            'order'          => 'DESC',
+            'order'          => 'DESC'
         );
+        
+        error_log('Query args: ' . print_r($args, true));
 
-        $quizzes = get_posts($args);
+        // Execute the query
+        $query = new WP_Query($args);
+        $quizzes = $query->posts;
+        
+        error_log('Found ' . count($quizzes) . ' quizzes for teacher ' . $teacher_id);
         
         // Add quiz metadata
-        foreach ($quizzes as &$quiz) {
-            $quiz->quiz_url = get_permalink($quiz->ID);
-            $quiz->quiz_date = get_the_date('d/m/Y', $quiz->ID);
+        $formatted_quizzes = array();
+        foreach ($quizzes as $quiz) {
+            $quiz_data = new stdClass();
+            $quiz_data->ID = $quiz->ID;
+            $quiz_data->post_title = $quiz->post_title;
+            $quiz_data->quiz_url = get_permalink($quiz->ID);
+            $quiz_data->quiz_date = get_the_date('d/m/Y', $quiz->ID);
+            
+            error_log('Quiz found - ID: ' . $quiz_data->ID . 
+                     ', Title: ' . $quiz_data->post_title . 
+                     ', URL: ' . $quiz_data->quiz_url);
+                     
+            $formatted_quizzes[] = $quiz_data;
         }
         
-        return $quizzes;
+        error_log('=== GET_TEACHER_QUIZZES END ===');
+        return $formatted_quizzes;
     }
 
     /**
@@ -271,168 +317,114 @@ class User_Dashboard_Shortcode {
         $teacher = get_userdata($teacher_id);
         return $teacher ? $teacher->display_name : '';
     }
-
+    
     /**
-     * Render dashboard HTML
+     * Render the dashboard HTML
+     *
+     * @param array $atts Shortcode attributes
+     * @return string Dashboard HTML
      */
     public function render_dashboard($atts) {
-        // Only show to logged in users
         if (!is_user_logged_in()) {
-            return '<div class="user-dashboard-login-notice">יש להתחבר למערכת כדי לצפות בלוח הבקרה.</div>';
+            return '<p>' . __('Please log in to view your dashboard.', 'hello-theme-child') . '</p>';
         }
 
-        // Parse attributes with defaults
+        // Merge with defaults
         $atts = shortcode_atts($this->defaults, $atts, 'user_dashboard');
         
-        // Get vehicle type text
-        $vehicle_text = $this->get_vehicle_type_text($atts['vehicle_type']);
+        // Get teacher quiz button if enabled
+        $teacher_quiz_button = '';
+        if ($atts['show_teacher_quizzes'] === 'true') {
+            $teacher_quiz_button = do_shortcode('[teacher_quiz_button]');
+        }
+
+        // Get user info
+        $current_user = wp_get_current_user();
+        $user_name = $current_user->display_name;
+        $welcome_text = sprintf($atts['welcome_text'], $user_name);
         
-        // Prepare welcome text
-        $welcome_text = sprintf($atts['welcome_text'], $this->get_user_full_name());
+        // Get course access info
+        $access_info = $this->get_user_course_access_info();
+        $expiry_info = '';
+        
+        if ($access_info) {
+            $expiry_date = date_i18n(get_option('date_format'), $access_info['expires']);
+            $expiry_info = sprintf(
+                '<div class="access-info">%s: %s</div>',
+                __('Access expires on', 'hello-theme-child'),
+                $expiry_date
+            );
+        }
 
         ob_start();
         ?>
         <div class="user-dashboard-container">
+            <div class="dashboard-header">
+                <h2><?php echo esc_html($welcome_text); ?></h2>
+                <?php echo $expiry_info; ?>
+            </div>
+            
             <div class="dashboard-content">
-                <!-- Left Column - User Panel -->
-                <div class="dashboard-column user-panel">
-                    <div class="user-greeting">
-                        <h2><?php echo esc_html($welcome_text); ?></h2>
-                        <div class="user-meta">
-                            <div class="meta-item date">
-                                <span class="meta-icon">📅</span>
-                                <span class="meta-text"><?php echo esc_html($this->get_current_date()); ?></span>
-                            </div>
-                            <div class="meta-item track">
-                                <span class="meta-icon">🎯</span>
-                                <span class="meta-text"><?php echo esc_html($atts['track_name']); ?></span>
-                            </div>
-                            <?php 
-                            // Display LearnDash course access information
-                            $access_info = $this->get_user_course_access_info();
-                            if ($access_info && $access_info['has_access']) :
-                            ?>
-                            <div class="meta-item subscription-status <?php echo esc_attr($access_info['summary']['class']); ?>">
-                                <span class="meta-icon"><?php echo $access_info['summary']['icon']; ?></span>
-                                <span class="meta-text"><?php echo esc_html($access_info['summary']['text']); ?></span>
-                            </div>
-                            <?php endif; ?>
-                        </div>
-                    </div>
-                    <div class="user-actions">
-                        <a href="<?php echo esc_url($atts['account_url']); ?>" class="user-action-link edit-account">
-                            <span class="link-icon">✏️</span>
-                            <span class="link-text">ערוך חשבון (<?php echo esc_html($vehicle_text); ?>)</span>
-                        </a>
-                        <?php if ($atts['show_stats'] === 'true') : ?>
-                            <?php 
-                            // Check if current user is a teacher
-                            $current_user = wp_get_current_user();
-                            $is_teacher = false;
-                            $teacher_roles = array('administrator', 'school_teacher', 'wdm_instructor', 'instructor', 'wdm_swd_instructor', 'swd_instructor');
-                            
-                            foreach ($teacher_roles as $role) {
-                                if (in_array($role, $current_user->roles)) {
-                                    $is_teacher = true;
-                                    break;
-                                }
-                            }
-                            
-                            if ($is_teacher) {
-                                // Teacher - redirect to teacher dashboard with their ID
-                                $stats_url = 'https://test-li.ussl.co.il/teacher_dashboard/?teacher_id=' . $current_user->ID;
-                            } else {
-                                // Student - scroll to quiz progress details on same page
-                                $stats_url = '#quiz_progress_details';
-                            }
-                            ?>
-                        <a href="<?php echo esc_url($stats_url); ?>" class="user-action-link stats" <?php echo !$is_teacher ? 'onclick="document.getElementById(\"quiz_progress_details\").style.display=\"block\"; document.getElementById(\"quiz_progress_details\").scrollIntoView({behavior: \"smooth\"}); return false;"' : ''; ?>>
-                            <span class="link-icon">📊</span>
-                            <span class="link-text">סטטיסטיקות לימוד</span>
-                        </a>
-                        <?php endif; ?>
-                        <?php if ($atts['show_logout'] === 'true') : ?>
-                        <a href="<?php echo esc_url(wp_logout_url(home_url())); ?>" class="user-action-link logout">
-                            <span class="link-icon">🚪</span>
-                            <span class="link-text">התנתק</span>
-                        </a>
-                        <?php endif; ?>
-                    </div>
-                </div>
-
-                <!-- Middle Column - Practice Tests -->
-                <?php if ($atts['show_practice'] === 'true' || $atts['show_real_test'] === 'true' || $atts['show_teacher_quizzes'] === 'true') : ?>
-                <div class="dashboard-column test-column">
-                    <div class="column-header">
-                        <h3>מבחנים כדוגמת מבחן התיאוריה</h3>
-                    </div>
-                    <div class="button-group">
-                        <?php if ($atts['show_practice'] === 'true') : ?>
-                        <a href="<?php echo esc_url(home_url('quizzes/מבחן-תרגול-להמחשה/')); ?>" class="dashboard-button practice-button">
-                            <span class="button-text">מבחני תרגול</span>
+                <div class="dashboard-section">
+                    <h3><?php echo esc_html($atts['track_name']); ?></h3>
+                    <div class="dashboard-buttons">
+                        <a href="<?php echo esc_url($atts['practice_url']); ?>" class="dashboard-button practice-button">
                             <span class="button-icon">📝</span>
+                            <span class="button-text"><?php _e('תרגול', 'hello-theme-child'); ?></span>
                         </a>
+                        
+                        <?php if ($atts['show_teacher_quizzes'] === 'true' && !empty($teacher_quiz_button)) : ?>
+                            <?php echo $teacher_quiz_button; ?>
                         <?php endif; ?>
+                        
                         <?php if ($atts['show_real_test'] === 'true') : ?>
-                        <a href="<?php echo esc_url(home_url('/courses/פרטי/lessons/פרק-01-תורת-החינוך-התעברותי-פרק-מבוא/quizzes/מבחן-אמת-כמו-בתאוריה/')); ?>" class="dashboard-button real-test-button">
-                            <span class="button-text">מבחני אמת – כמו בתיאוריה</span>
-                            <span class="button-icon">📋</span>
+                        <a href="<?php echo esc_url($atts['real_test_url']); ?>" class="dashboard-button real-test-button">
+                            <span class="button-icon">📊</span>
+                            <span class="button-text"><?php _e('מבחן אמיתי', 'hello-theme-child'); ?></span>
                         </a>
-                        <?php endif; ?>
-                        <?php if ($atts['show_teacher_quizzes'] === 'true') : ?>
-                            <?php 
-                            $teacher_id = $this->get_student_teacher_id();
-                            if ($teacher_id) {
-                                $teacher_quizzes = $this->get_teacher_quizzes($teacher_id, 1); // Get only the latest quiz
-                                if (!empty($teacher_quizzes)) {
-                                    $latest_quiz = $teacher_quizzes[0];
-                                    $quiz_url = $latest_quiz->quiz_url;
-                                } else {
-                                    // Default URL if no quizzes found - you can change this
-                                    $quiz_url = home_url('/quizzes/');
-                                }
-                            } else {
-                                // Default URL if no teacher assigned - you can change this
-                                $quiz_url = home_url('/quizzes/');
-                            }
-                            ?>
-                            <a href="<?php echo esc_url($quiz_url); ?>" class="dashboard-button teacher-quiz-button">
-                                <span class="button-text">מבחן מורה</span>
-                                <span class="button-icon">🎓</span>
-                            </a>
                         <?php endif; ?>
                     </div>
                 </div>
-                <?php endif; ?>
-
-                <!-- Right Column - Questions by Topic -->
-                <?php if ($atts['show_study_materials'] === 'true' || $atts['show_topic_tests'] === 'true') : ?>
-                <div class="dashboard-column questions-column">
+                
+                <div class="dashboard-section">
                     <div class="column-header">
-                        <h3>שאלות מהמאגר לפי נושאים</h3>
+                        <h3><?php _e('שאלות מהמאגר לפי נושאים', 'hello-theme-child'); ?></h3>
                     </div>
                     <div class="button-group">
                         <?php if ($atts['show_study_materials'] === 'true') : ?>
                         <a href="<?php echo esc_url($atts['study_materials_url']); ?>" class="dashboard-button study-materials-button">
-                            <span class="button-text">חומר לימוד לפי נושאים</span>
+                            <span class="button-text"><?php _e('חומר לימוד לפי נושאים', 'hello-theme-child'); ?></span>
                             <span class="button-icon">📚</span>
                         </a>
                         <?php endif; ?>
+                        
                         <?php if ($atts['show_topic_tests'] === 'true') : ?>
                         <a href="<?php echo esc_url($atts['topic_tests_url']); ?>" class="dashboard-button topic-tests-button">
-                            <span class="button-text">מבחנים לפי נושאים</span>
+                            <span class="button-text"><?php _e('מבחנים לפי נושאים', 'hello-theme-child'); ?></span>
                             <span class="button-icon">📝</span>
                         </a>
                         <?php endif; ?>
                     </div>
                 </div>
+                
+                <?php if ($atts['show_stats'] === 'true') : ?>
+                <div class="dashboard-section">
+                    <a href="<?php echo esc_url($atts['stats_url']); ?>" class="dashboard-button stats-button">
+                        <span class="button-icon">📊</span>
+                        <span class="button-text"><?php _e('סטטיסטיקות', 'hello-theme-child'); ?></span>
+                    </a>
+                </div>
                 <?php endif; ?>
             </div>
-
-            <!-- Footer -->
+            
+            <?php if ($atts['show_logout'] === 'true') : ?>
             <div class="dashboard-footer">
                 <p>בהצלחה בלימוד ובתרגול!</p>
+                <a href="<?php echo wp_logout_url(home_url()); ?>" class="logout-button">
+                    <?php _e('התנתק', 'hello-theme-child'); ?>
+                </a>
             </div>
+            <?php endif; ?>
         </div>
         <?php
         return ob_get_clean();

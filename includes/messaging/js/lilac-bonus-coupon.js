@@ -177,7 +177,7 @@
     };
 
     // Main function to show bonus message
-    const showBonusMessage = function() {
+    const showLilacBonusMessage = function() {
         if (!settings.enabled) {
             console.log('Lilac Bonus Debug - Disabled in settings');
             return false;
@@ -245,7 +245,7 @@
         // Wait for page to be fully loaded
         $(document).ready(function() {
             // Small delay to ensure all other systems are loaded
-            setTimeout(showBonusMessage, 2000);
+            setTimeout(showLilacBonusMessage, 2000);
         });
     };
 
